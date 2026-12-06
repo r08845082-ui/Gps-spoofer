@@ -1,0 +1,462 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Create project skeleton and source files
+        run: |
+          mkdir -p app/src/main/java/com/example/gpsspoofer
+
+          cat << 'EOF' > settings.gradle.kts
+          rootProject.name = "BumpyGpsSpoofer"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.gpsspoofer"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.gpsspoofer"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission
+                  android:name="android.permission.ACCESS_MOCK_LOCATION"
+                  tools:ignore="MockLocation,ProtectedPermissions" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="Bumpy GPS Spoofer"
+                  android:theme="@style/Theme.Material3.Dark.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".MockLocationService"
+                      android:exported="false"
+                      android:foregroundServiceType="location" />
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/gpsspoofer/MockLocationService.kt
+          package com.example.gpsspoofer
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.location.Location
+          import android.location.LocationManager
+          import android.location.provider.ProviderProperties
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.SystemClock
+          import kotlinx.coroutines.*
+          import kotlin.math.*
+
+          data class GpxPoint(val lat: Double, val lon: Double)
+
+          class MockLocationService : Service() {
+
+              private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+              private lateinit var locationManager: LocationManager
+              private var simulationJob: Job? = null
+
+              companion object {
+                  var routePoints: List<GpxPoint> = emptyList()
+                  var speedKmh: Double = 60.0
+                  var isRunning = false
+                  var progressPercent = 0
+                  const val CHANNEL_ID = "mock_gps_channel"
+                  const val ACTION_START = "START"
+                  const val ACTION_STOP = "STOP"
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  createNotificationChannel()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_START -> startSimulation()
+                      ACTION_STOP -> stopSimulation()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun setupTestProvider() {
+                  val provider = LocationManager.GPS_PROVIDER
+                  try {
+                      locationManager.removeTestProvider(provider)
+                  } catch (_: Exception) {}
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      locationManager.addTestProvider(
+                          provider,
+                          false, false, false, false, true, true, true,
+                          ProviderProperties.POWER_USAGE_LOW,
+                          ProviderProperties.ACCURACY_FINE
+                      )
+                  } else {
+                      @Suppress("DEPRECATION")
+                      locationManager.addTestProvider(
+                          provider,
+                          false, false, false, false, true, true, true,
+                          1, 1
+                      )
+                  }
+                  locationManager.setTestProviderEnabled(provider, true)
+              }
+
+              private fun startSimulation() {
+                  if (routePoints.size < 2) return
+                  setupTestProvider()
+                  isRunning = true
+
+                  val notification = Notification.Builder(this, CHANNEL_ID)
+                      .setContentTitle("GPS Спуфер активен")
+                      .setContentText("Скорость: ${speedKmh.toInt()} км/ч")
+                      .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                      .build()
+                  startForeground(1, notification)
+
+                  simulationJob?.cancel()
+                  simulationJob = serviceScope.launch {
+                      val tickMs = 200L
+                      var currentSegment = 0
+                      var segmentProgress = 0.0
+
+                      while (isActive && currentSegment < routePoints.size - 1) {
+                          val p1 = routePoints[currentSegment]
+                          val p2 = routePoints[currentSegment + 1]
+                          val segmentDistMeters = haversineMeters(p1.lat, p1.lon, p2.lat, p2.lon)
+
+                          val speedMs = (speedKmh * 1000.0) / 3600.0
+                          val stepMeters = speedMs * (tickMs / 1000.0)
+
+                          if (segmentDistMeters <= 0.1) {
+                              currentSegment++
+                              continue
+                          }
+
+                          segmentProgress += stepMeters / segmentDistMeters
+                          if (segmentProgress >= 1.0) {
+                              segmentProgress = 0.0
+                              currentSegment++
+                              if (currentSegment >= routePoints.size - 1) break
+                          }
+
+                          val curP1 = routePoints[currentSegment]
+                          val curP2 = routePoints[currentSegment + 1]
+                          val lat = curP1.lat + (curP2.lat - curP1.lat) * segmentProgress
+                          val lon = curP1.lon + (curP2.lon - curP1.lon) * segmentProgress
+                          val bearing = calculateBearing(curP1.lat, curP1.lon, curP2.lat, curP2.lon)
+
+                          pushMockLocation(lat, lon, speedMs.toFloat(), bearing)
+                          progressPercent = ((currentSegment.toDouble() / (routePoints.size - 1)) * 100).toInt()
+                          delay(tickMs)
+                      }
+                      stopSimulation()
+                  }
+              }
+
+              private fun pushMockLocation(lat: Double, lon: Double, speedMs: Float, bearing: Float) {
+                  val mockLocation = Location(LocationManager.GPS_PROVIDER).apply {
+                      latitude = lat
+                      longitude = lon
+                      altitude = 250.0
+                      time = System.currentTimeMillis()
+                      accuracy = 3.0f
+                      speed = speedMs
+                      this.bearing = bearing
+                      elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+                  }
+                  try {
+                      locationManager.setTestProviderLocation(LocationManager.GPS_PROVIDER, mockLocation)
+                  } catch (_: SecurityException) {}
+              }
+
+              private fun stopSimulation() {
+                  isRunning = false
+                  simulationJob?.cancel()
+                  try {
+                      locationManager.removeTestProvider(LocationManager.GPS_PROVIDER)
+                  } catch (_: Exception) {}
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  stopSelf()
+              }
+
+              private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+                  val r = 6371000.0
+                  val dLat = Math.toRadians(lat2 - lat1)
+                  val dLon = Math.toRadians(lon2 - lon1)
+                  val a = sin(dLat / 2).pow(2) +
+                          cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLon / 2).pow(2)
+                  return 2 * r * asin(sqrt(a))
+              }
+
+              private fun calculateBearing(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Float {
+                  val dLon = Math.toRadians(lon2 - lon1)
+                  val y = sin(dLon) * cos(Math.toRadians(lat2))
+                  val x = cos(Math.toRadians(lat1)) * sin(Math.toRadians(lat2)) -
+                          sin(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * cos(dLon)
+                  return ((Math.toDegrees(atan2(y, x)) + 360) % 360).toFloat()
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          CHANNEL_ID, "GPS Spoofer", NotificationManager.IMPORTANCE_LOW
+                      )
+                      getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+                  }
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  serviceScope.cancel()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/gpsspoofer/MainActivity.kt
+          package com.example.gpsspoofer
+
+          import android.Manifest
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.*
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import org.xmlpull.v1.XmlPullParser
+          import org.xmlpull.v1.XmlPullParserFactory
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var tvStatus: TextView
+              private lateinit var tvSpeed: TextView
+              private lateinit var seekSpeed: SeekBar
+
+              private val pickGpxLauncher = registerForActivityResult(
+                  ActivityResultContracts.OpenDocument()
+              ) { uri: Uri? ->
+                  uri?.let {
+                      val points = parseGpx(it)
+                      MockLocationService.routePoints = points
+                      tvStatus.text = "Загружено точек: ${points.size}"
+                  }
+              }
+
+              private val requestPermsLauncher = registerForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+                  requestPermsLauncher.launch(perms.toTypedArray())
+
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 80, 48, 48)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "bumpy. GPS Spoofer"
+                      textSize = 24f
+                  }
+
+                  tvStatus = TextView(this).apply {
+                      text = "Маршрут не выбран"
+                      setPadding(0, 24, 0, 24)
+                  }
+
+                  val btnDevSettings = Button(this).apply {
+                      text = "1. Открыть настройки разработчика"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                      }
+                  }
+
+                  val btnLoadGpx = Button(this).apply {
+                      text = "2. Выбрать .GPX файл"
+                      setOnClickListener {
+                          pickGpxLauncher.launch(arrayOf("*/*"))
+                      }
+                  }
+
+                  tvSpeed = TextView(this).apply {
+                      text = "Скорость: 60 км/ч"
+                      setPadding(0, 32, 0, 8)
+                  }
+
+                  seekSpeed = SeekBar(this).apply {
+                      max = 500
+                      progress = 60
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, value: Int, fromUser: Boolean) {
+                              val spd = value.coerceAtLeast(1)
+                              MockLocationService.speedKmh = spd.toDouble()
+                              tvSpeed.text = "Скорость: $spd км/ч"
+                          }
+                          override fun onStartTrackingTouch(sb: SeekBar?) {}
+                          override fun onStopTrackingTouch(sb: SeekBar?) {}
+                      })
+                  }
+
+                  val btnStart = Button(this).apply {
+                      text = "▶ Запустить маршрут"
+                      setOnClickListener {
+                          if (MockLocationService.routePoints.size < 2) {
+                              Toast.makeText(this@MainActivity, "Сначала выберите GPX файл!", Toast.LENGTH_SHORT).show()
+                              return@setOnClickListener
+                          }
+                          val intent = Intent(this@MainActivity, MockLocationService::class.java).apply {
+                              action = MockLocationService.ACTION_START
+                          }
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              startForegroundService(intent)
+                          } else {
+                              startService(intent)
+                          }
+                          tvStatus.text = "Симуляция запущена (${MockLocationService.routePoints.size} точек)"
+                      }
+                  }
+
+                  val btnStop = Button(this).apply {
+                      text = "⏹ Остановить"
+                      setOnClickListener {
+                          val intent = Intent(this@MainActivity, MockLocationService::class.java).apply {
+                              action = MockLocationService.ACTION_STOP
+                          }
+                          startService(intent)
+                          tvStatus.text = "Остановлено"
+                      }
+                  }
+
+                  layout.addView(title)
+                  layout.addView(tvStatus)
+                  layout.addView(btnDevSettings)
+                  layout.addView(btnLoadGpx)
+                  layout.addView(tvSpeed)
+                  layout.addView(seekSpeed)
+                  layout.addView(btnStart)
+                  layout.addView(btnStop)
+                  setContentView(layout)
+              }
+
+              private fun parseGpx(uri: Uri): List<GpxPoint> {
+                  val points = mutableListOf<GpxPoint>()
+                  contentResolver.openInputStream(uri)?.use { inputStream ->
+                      val factory = XmlPullParserFactory.newInstance()
+                      val parser = factory.newPullParser()
+                      parser.setInput(inputStream, "UTF-8")
+                      var eventType = parser.eventType
+                      while (eventType != XmlPullParser.END_DOCUMENT) {
+                          if (eventType == XmlPullParser.START_TAG &&
+                              (parser.name == "trkpt" || parser.name == "rtept" || parser.name == "wpt")
+                          ) {
+                              val lat = parser.getAttributeValue(null, "lat")?.toDoubleOrNull()
+                              val lon = parser.getAttributeValue(null, "lon")?.toDoubleOrNull()
+                              if (lat != null && lon != null) {
+                                  points.add(GpxPoint(lat, lon))
+                              }
+                          }
+                          eventType = parser.next()
+                      }
+                  }
+                  return points
+              }
+          }
+          EOF
+
+      - name: Generate Gradle Wrapper
+        run: gradle wrapper --gradle-version 8.7
+
+      - name: Assemble Debug APK
+        run: ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bumpy-gps-spoofer-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
